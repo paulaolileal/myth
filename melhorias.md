@@ -563,3 +563,376 @@ Tambem documentar que a extensao so funciona com Created() e nao com CreatedAtRo
 **Problem / Gap:** The asymmetry is invisible at the call site. Code that switches from `ICommand<T>` to `ICommand` (for void operations) silently changes the exception type visible to callers and breaks tests/middleware that catch `PipelineException`. The developer has no warning about this behavior difference.
 
 **Suggested improvement:** Ensure that `Process<TCommand>()` wraps thrown exceptions in `PipelineException` consistently with `Process<TCommand, TResult>()`. Alternatively, document this asymmetry explicitly in XMLDoc on both overloads so developers know to use `ICommand<bool>` for commands that need consistent exception wrapping.
+
+---
+
+## Sentry.For<TEnum>() — aceita apenas Enum, não tipos arbitrários como Guid
+
+**Library:** Myth.Guard
+**Discovered:** 2026-06-10
+**Status:** 📋 OPEN
+**Context:** Implementando handlers de autenticação no Syncr. Ao validar existência de usuário usando `Sentry.For(userId)` onde `userId` é um `Guid`, o build falha.
+
+**Current behavior:**
+`Sentry.For<TEnum>(TEnum value, string paramName)` tem a restrição `where TEnum : Enum`. Chamadas com `Guid` (ou qualquer outro tipo não-Enum) causam CS0315 em compilação:
+
+```csharp
+// FAILS — Guid não satisfaz constraint TEnum : Enum
+await Sentry.For(user.UserId)  // CS0315
+    .Respect(_ => user != null)
+    .WithStatusCode(StatusCodes.Status404NotFound)
+    .WithMessage("User not found.")
+    .ValidateAndThrowAsync(cancellationToken: cancellationToken);
+
+// CORRECT — usar string sempre funciona
+await Sentry.For(user.UserId.ToString())
+    .Respect(_ => user != null)
+    .WithStatusCode(StatusCodes.Status404NotFound)
+    .WithMessage("User not found.")
+    .ValidateAndThrowAsync(cancellationToken: cancellationToken);
+```
+
+Erro em cascata: a falha em `Sentry.For(Guid)` também quebra o `WithStatusCode(int)` no mesmo fluent chain, gerando CS1503 adicional mesmo que o status code seja correto.
+
+**Problem / Gap:**
+Não está documentado no skill que `Sentry.For()` tem constraint Enum. O padrão "validar se entidade existe" (Guid → bool) é extremamente comum em handlers, mas requer o workaround `.ToString()` que não é intuitivo.
+
+**Suggested improvement:**
+1. Adicionar overload `Sentry.For(string value)` explícito (sem constraint Enum) para strings.
+2. Ou adicionar `Sentry.For<T>(T value)` sem constraint para uso genérico, substituindo ou complementando o overload Enum.
+3. Documentar no skill que `Sentry.For()` aceita strings e enums, mas não Guid ou outros value types.
+
+---
+
+## IDispatcher.DispatchCommandAsync — requer dois type parameters
+
+**Library:** Myth.Flow.Actions
+**Discovered:** 2026-06-10
+**Status:** 📋 OPEN
+**Context:** Implementando AuthController no Syncr. Ao chamar `DispatchCommandAsync<AuthResponseDto>(command, ct)` com um único type parameter, o compilador resolve para overload errado.
+
+**Current behavior:**
+A assinatura correta do dispatcher é `DispatchCommandAsync<TCommand, TResult>(TCommand command, CancellationToken ct)` com **dois type parameters obrigatórios**. Chamar com apenas um type parameter (`<AuthResponseDto>`) faz o compilador tentar converter o command para `AuthResponseDto`, gerando CS1503.
+
+```csharp
+// FAILS — TResult only: command não converte para AuthResponseDto
+var result = await dispatcher.DispatchCommandAsync<AuthResponseDto>(command, ct);
+
+// CORRECT — ambos type parameters explícitos
+var result = await dispatcher.DispatchCommandAsync<RegisterCommand, AuthResponseDto>(command, ct);
+```
+
+O retorno é `CommandResult<TResult>`. Para acessar o valor, usar `.Data`:
+```csharp
+var result = await dispatcher.DispatchCommandAsync<RegisterCommand, AuthResponseDto>(command, ct);
+result.Data!.AccessToken;  // .Data é TResult
+result.IsSuccess;          // bool
+result.ErrorMessage;       // string? em caso de falha
+```
+
+**Problem / Gap:**
+O skill `myth-flow-actions` não mostra exemplos de uso do `IDispatcher` em controllers. Desenvolvedores assumem que podem omitir o TCommand type parameter por inferência, mas o compilador não consegue inferir ambos os parâmetros automaticamente.
+
+**Suggested improvement:**
+1. Adicionar exemplo de controller usando `DispatchCommandAsync<TCmd, TResult>` no skill.
+2. Considerar criar extension method que aceita um único type parameter com inferência: `dispatcher.Dispatch(command, ct)` onde o tipo de retorno é inferido de `ICommand<TResult>`.
+3. Documentar que o retorno é `CommandResult<T>` e que `.Data` é a propriedade para o valor.
+
+---
+
+## IDispatcher.DispatchQueryAsync — sem CancellationToken, usa CacheOptions
+
+**Library:** Myth.Flow.Actions
+**Discovered:** 2026-06-10
+**Status:** 📋 OPEN
+**Context:** Implementando AuthController no Syncr. Chamar `DispatchQueryAsync<TQuery, TResult>(query, ct)` passando CancellationToken como segundo argumento causa CS1503.
+
+**Current behavior:**
+A assinatura de `DispatchQueryAsync<TQuery, TResult>` é:
+```csharp
+Task<QueryResult<TResult>> DispatchQueryAsync<TQuery, TResult>(TQuery query, CacheOptions? cacheOptions = null)
+```
+
+Não há `CancellationToken`. O segundo parâmetro é `CacheOptions?` (para cache de queries). O CancellationToken é gerenciado internamente pelo framework (via HttpContext).
+
+```csharp
+// FAILS — CancellationToken não é CacheOptions?
+var result = await dispatcher.DispatchQueryAsync<GetCurrentUserQuery, UserResponseDto>(query, ct);
+
+// CORRECT — sem CancellationToken
+var result = await dispatcher.DispatchQueryAsync<GetCurrentUserQuery, UserResponseDto>(query);
+result.Data;  // TResult
+```
+
+**Problem / Gap:**
+A assimetria entre `DispatchCommandAsync` (tem CancellationToken) e `DispatchQueryAsync` (não tem CancellationToken) não está documentada. Desenvolvedores que passam `ct` para queries recebem um CS1503 confuso ("cannot convert CancellationToken to CacheOptions?").
+
+**Suggested improvement:**
+1. Documentar claramente no skill que queries não recebem CancellationToken — o segundo parâmetro opcional é `CacheOptions?`.
+2. Considerar adicionar overload com CancellationToken para consistência com commands.
+3. Explicar que o CancellationToken para queries é gerenciado internamente.
+
+---
+
+## Guard<TException>() chaining requires .And() — not documented in skill
+
+**Library:** Myth.Guard
+**Discovered:** 2026-06-10
+**Status:** 📋 OPEN
+**Context:** Registering multiple external API exception mappings (TraktException, TmdbException, IgdbException) in `AddGuard()` in `ServiceCollectionExtensions.cs` (Syncr project).
+
+**Current behavior:**
+When calling `AddGuard(config => config.AutoGuardCommonExceptions().Guard<TraktException>().WithStatusCode(424).WithResponse(...))`, chaining a second `.Guard<TmdbException>()` after the first mapping fails because `.WithResponse()` returns `ExceptionMappingBuilder<TException>`, not `GuardBuilder`. There is no `.Guard<T>()` method on `ExceptionMappingBuilder<T>`.
+
+```csharp
+// FAILS — cannot chain second Guard<> from ExceptionMappingBuilder
+config
+    .Guard<TraktException>().WithStatusCode(424).WithResponse(ex => ex.Message)
+    .Guard<TmdbException>()... // CompileError: ExceptionMappingBuilder has no Guard<>
+
+// CORRECT — .And() returns to GuardBuilder to allow next Guard<> registration
+config
+    .Guard<TraktException>().WithStatusCode(424).WithResponse(ex => ex.Message).And()
+    .Guard<TmdbException>().WithStatusCode(424).WithResponse(ex => ex.Message).And()
+    .Guard<IgdbException>().WithStatusCode(424).WithResponse(ex => ex.Message).And()
+```
+
+**Problem / Gap:**
+The `.And()` method is not mentioned in the `myth-guard` SKILL.md. The section "Exception Mapping" only shows single exception registration. Developers who try to chain multiple `Guard<>()` calls will hit a compile error with no obvious fix — the `ExceptionMappingBuilder<T>` type is not documented.
+
+**Suggested improvement:**
+1. Add a multi-exception mapping example to the `myth-guard` SKILL.md showing `.And()` for chaining back to `GuardBuilder`.
+2. Consider renaming `.And()` to `.Done()` or `.EndGuard()` for clarity, or adding an overload that accepts a callback-style config per exception to avoid the return type juggling.
+
+---
+
+## DoGet/DoPost silently swallows PreRequestSettings exceptions — NoActionMadeException hides real cause
+
+**Library:** Myth.Rest
+**Discovered:** 2026-06-11
+**Status:** ✅ FIXED 2026-06-20 — Library fix applied: `PreRequestSettings()` in `RestBuilder.cs` now uses `TryAddWithoutValidation` instead of `Add` when applying custom headers to `HttpClient.DefaultRequestHeaders`. This prevents `InvalidOperationException` for content headers like `Content-Type`.
+**Context:** Syncr project. `TraktOAuthRepository` uses `IRestFactory.Create(lambda)` with `WithHeader("Content-Type", "application/json")`. `BuildAsync()` consistently threw `NoActionMadeException: No requests have been made!`
+
+**Root cause:**
+`DoGet()` (and all other `Do*` methods) wrap their entire body in try/catch. When `PreRequestSettings()` throws, the exception is stored in `_exception` but `_request` is never assigned. On `BuildAsync()`, `ProcessAsync()` checks `_request is null` and throws `NoActionMadeException`, completely hiding the original exception.
+
+`WithHeader("Content-Type", "application/json")` adds the header to `_customHeaders`. `PreRequestSettings()` then calls `httpClient.DefaultRequestHeaders.Add("Content-Type", "application/json")`. `Content-Type` is a content header — adding it to `DefaultRequestHeaders` throws `InvalidOperationException: Misused header name 'Content-Type'`. That exception was silently swallowed inside `DoPost`, leaving `_request = null`.
+
+```csharp
+// DoGet — exception in PreRequestSettings() leaves _request as null
+public IRestPostProcessing DoGet(string url) {
+    try {
+        _isFileOperation = false;
+        PreRequestSettings();        // throws InvalidOperationException for Content-Type
+        _request = async (ct) => ... // never reached
+    } catch (Exception exception) {
+        _exception = exception;      // stored but never rethrown — _request stays null
+    }
+    return this;
+}
+
+// BuildAsync calls ProcessAsync which then throws the misleading NoActionMadeException
+protected async Task<(HttpResponseMessage, TimeSpan)> ProcessAsync(...) {
+    if (_request is null)
+        throw new NoActionMadeException();  // hides the real error
+    ...
+}
+```
+
+**Library fix applied (`RestBuilder.cs` `PreRequestSettings()`):**
+Changed `httpClient.DefaultRequestHeaders.Add(header.Key, header.Value)` to `httpClient.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value)`. This bypasses header validation and prevents `InvalidOperationException` for content headers. `Content-Type` for POST/PUT/PATCH bodies is already set correctly by `ToHttpContent()` on `StringContent`, so the value from `DefaultRequestHeaders` is effectively a no-op for those cases.
+
+**Problem / Gap:**
+The try/catch in `Do*` methods silently swallows exceptions thrown during setup (`PreRequestSettings`). The developer sees `NoActionMadeException` instead of the actual error, making diagnosis extremely difficult. The real error only exists in `_exception` which is never consulted by `BuildAsync`.
+
+**Remaining suggested improvements:**
+1. `BuildAsync` should still check `_exception` before calling `ProcessAsync`: if set, rethrow it directly instead of proceeding to `NoActionMadeException` — so any future `PreRequestSettings` errors are immediately visible.
+2. Document in the skill that `Content-Type` is a content header automatically set by `DoPost`/`DoPut`/`DoPatch` via `HttpContent`, and `WithHeader("Content-Type", ...)` is redundant.
+
+---
+
+## IRestRequest cannot be reused — NoActionMadeException on second call in same scope
+
+**Library:** Myth.Rest
+**Discovered:** 2026-06-12
+**Status:** ✅ ROOT CAUSE FOUND — application-level fix applied. Library-level improvement pending.
+**Context:** Syncr project. `TmdbRepository` stored `_client = restFactory.Create("tmdb")` as a `readonly` field and called `_client.DoGet(...).BuildAsync()` in multiple methods (GetMovieImagesAsync, GetShowImagesAsync, etc.). The first call succeeds; every subsequent call in the same DI scope throws `NoActionMadeException`.
+
+**Root cause:**
+`IRestRequest` is a **stateful builder** whose HTTP verb state is consumed by `BuildAsync()`. After the first `BuildAsync()` completes, the internal `_request` delegate is cleared/reset. When `DoGet()` is called again on the same instance, the verb is set — but something in the builder state from the prior execution causes `BuildAsync()` to see `_request == null` and throw `NoActionMadeException`.
+
+This is most visible when the same repository method is called multiple times in a loop (e.g., `SyncMoviesAsync` iterates over N movies and calls `GetMovieImagesAsync` for each one):
+
+```csharp
+// WRONG — _client is consumed after first BuildAsync()
+public class TmdbRepository(IRestFactory restFactory) {
+    private readonly IRestRequest _client = restFactory.Create("tmdb"); // stored once
+
+    public async Task<TmdbImagesDto> GetMovieImagesAsync(int tmdbId, ...) {
+        var req = await _client.DoGet($"movie/{tmdbId}/images")... .BuildAsync(ct); // ✅ first call
+        ...
+    }
+    // second call to same method: _client.DoGet() on consumed builder → NoActionMadeException
+}
+
+// CORRECT — create a fresh builder per request
+public class TmdbRepository(IRestFactory restFactory) {
+    private IRestRequest Client() => restFactory.Create("tmdb"); // factory method
+
+    public async Task<TmdbImagesDto> GetMovieImagesAsync(int tmdbId, ...) {
+        var req = await Client().DoGet($"movie/{tmdbId}/images")... .BuildAsync(ct); // always fresh
+        ...
+    }
+}
+```
+
+**Why single-call repos escape this bug:**
+Repositories like `TraktRepository` were already fixed to use `CreateClient()`. Repos that only call each method once per HTTP request scope (no loops) never trigger the reuse — only repos called in loops expose the issue.
+
+**Problem / Gap:**
+1. No warning or documentation that `IRestRequest` is single-use per `BuildAsync()` call.
+2. The error (`NoActionMadeException`) does not hint at "instance was already used" — it looks like `.DoGet()` was never called, misleading the developer.
+3. Pattern of `private readonly IRestRequest _client = restFactory.Create(...)` is natural and appears in most codebases; the safe pattern is not documented.
+
+**Suggested improvement:**
+1. Document in the `myth-rest` SKILL.md that `IRestRequest` must **not** be stored as a field. The correct pattern is to call `restFactory.Create("name")` inside each method or use a `private IRestRequest Client() => restFactory.Create("name")` factory method.
+2. OR make `IRestRequest` re-entrant by resetting its state after each `BuildAsync()` so it can be safely reused.
+3. `BuildAsync()` or `ProcessAsync()` should throw a more descriptive error: "IRestRequest instance was already consumed. Call restFactory.Create() to get a fresh builder." instead of the generic `NoActionMadeException`.
+
+---
+
+## WithBodyDeserialization(CaseStrategy.SnakeCase) silently returns null fields for positional records
+
+**Library:** Myth.Rest
+**Discovered:** 2026-06-25
+**Status:** ⚠️ OPEN — worked around via manual deserialization with System.Text.Json
+
+---
+
+### Minimal reproduction
+
+**DTOs (positional records, no JSON attributes):**
+```csharp
+public record CoverDto(int Id, string Url, int Width, int Height);
+
+public record GameDto(
+    int Id,
+    string Name,
+    string? Summary,
+    CoverDto? Cover,
+    double? Rating,
+    long? FirstReleaseDate
+);
+```
+
+**JSON returned by the external API (snake_case keys):**
+```json
+[
+  {
+    "id": 146272,
+    "name": "The Legend of Banjo-Kazooie: The Jiggies of Time",
+    "summary": "A ROM hack based on Ocarina of Time.",
+    "cover": {
+      "id": 141868,
+      "url": "//images.igdb.com/igdb/image/upload/t_thumb/co31gs.jpg",
+      "width": 1999,
+      "height": 2666
+    },
+    "rating": 85.0,
+    "first_release_date": 1595376000
+  }
+]
+```
+
+**RestFactory configuration:**
+```csharp
+services.AddRestFactory()
+    .AddRestConfiguration("api", conf => conf
+        .WithBaseUrl("https://api.example.com/v4/")
+        .WithHeader("Client-ID", "...")
+        .WithBodyDeserialization(CaseStrategy.SnakeCase));  // ← expected to handle snake_case response
+```
+
+**Repository code:**
+```csharp
+var response = await restFactory.Create("api")
+    .DoPost("games", "fields id,name,summary,cover.*,rating,first_release_date; limit 1;")
+    .OnResult(res => res.UseTypeForSuccess<IEnumerable<GameDto>>())
+    .OnError(err => err.ThrowForNonSuccess())
+    .BuildAsync(ct);
+
+var games = response.GetAs<IEnumerable<GameDto>>();
+```
+
+**Actual result — all fields except `id` are null:**
+```
+games[0].Id             = 146272   ✅
+games[0].Name           = null     ❌ (expected "The Legend of Banjo-Kazooie...")
+games[0].Summary        = null     ❌ (expected "A ROM hack...")
+games[0].Cover          = null     ❌ (expected CoverDto with Id=141868, Url="//...")
+games[0].Rating         = null     ❌ (expected 85.0)
+games[0].FirstReleaseDate = null   ❌ (expected 1595376000)
+```
+
+**Expected result — all fields populated:**
+```
+games[0].Id               = 146272
+games[0].Name             = "The Legend of Banjo-Kazooie: The Jiggies of Time"
+games[0].Summary          = "A ROM hack based on Ocarina of Time."
+games[0].Cover.Id         = 141868
+games[0].Cover.Url        = "//images.igdb.com/..."
+games[0].Rating           = 85.0
+games[0].FirstReleaseDate = 1595376000
+```
+
+---
+
+### Root cause hypothesis
+
+`WithBodyDeserialization(CaseStrategy.SnakeCase)` does NOT correctly apply `JsonNamingPolicy.SnakeCaseLower` (or equivalent) when deserializing positional C# records via `GetAs<T>()`. The snake_case → PascalCase mapping fails silently: no exception is thrown, but all `string`, `object`, and nullable fields default to `null`, while `int` fields (whose single-word lowercase name happens to match directly, e.g. `id` → `Id`) are populated.
+
+The bug is observable specifically when:
+- The target type is a **positional record** (constructor-based deserialization)
+- The JSON has **snake_case keys** (`name`, `first_release_date`, `cover`)
+- The C# properties are **PascalCase** (`Name`, `FirstReleaseDate`, `Cover`)
+
+---
+
+### Workaround (consumer-side)
+
+Bypass Myth.Rest deserialization entirely; use `DoNotMap()` + `response.ToString()` + manual STJ:
+
+```csharp
+private static readonly JsonSerializerOptions _jsonOptions = new() {
+    PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    PropertyNameCaseInsensitive = true
+};
+
+var response = await restFactory.Create("api")
+    .DoPost("games", queryBody)
+    .OnResult(res => res.DoNotMap())           // ← skip Myth.Rest deserialization
+    .OnError(err => err.ThrowForNonSuccess())
+    .BuildAsync(ct);
+
+var games = JsonSerializer.Deserialize<IEnumerable<GameDto>>(response.ToString(), _jsonOptions);
+// ✅ All fields populated correctly
+```
+
+---
+
+### Suggested fix (library-side)
+
+When `CaseStrategy.SnakeCase` is configured for deserialization, Myth.Rest must apply it as `JsonNamingPolicy.SnakeCaseLower` (available from .NET 8+) in the `JsonSerializerOptions` used by `GetAs<T>()`. The same options must also set `PropertyNameCaseInsensitive = true` as a safety net.
+
+```csharp
+// Expected internal behavior when CaseStrategy.SnakeCase is configured:
+var options = new JsonSerializerOptions {
+    PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    PropertyNameCaseInsensitive = true
+};
+return JsonSerializer.Deserialize<T>(responseBody, options);
+```
+
+Additionally:
+- If deserialization of a required constructor parameter fails, throw a descriptive exception (e.g., `ParsingTypeException`) instead of silently returning null fields.
+- Document in the Myth.Rest skill/README that `CaseStrategy.SnakeCase` applies `SnakeCaseLower` semantics and is required for APIs that return multi-word snake_case fields like `first_release_date`.
