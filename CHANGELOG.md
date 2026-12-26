@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Myth.Rest
+
+#### Fixed
+
+- Exceptions captured while building a request are now rethrown instead of being hidden behind `NoActionMadeException`.
+- Default headers are added without validation, so non-standard header values no longer throw.
+
 ## [4.4.1] — 2026-06-05
 
 ### Myth.Flow.Actions

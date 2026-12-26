@@ -428,8 +428,11 @@ public class RestBuilder : IRestBuilder, IRestRequest, IRestPostProcessing,
 	}
 
 	protected async Task<(HttpResponseMessage, TimeSpan)> ProcessAsync( CancellationToken cancellationToken = default ) {
-		if ( _request is null )
+		if ( _request is null ) {
+			if ( _exception is not null )
+				System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture( _exception ).Throw( );
 			throw new NoActionMadeException( );
+		}
 
 		var requestTime = new Stopwatch( );
 
@@ -470,7 +473,7 @@ public class RestBuilder : IRestBuilder, IRestRequest, IRestPostProcessing,
 				if ( httpClient.DefaultRequestHeaders.Contains( header.Key ) )
 					httpClient.DefaultRequestHeaders.Remove( header.Key );
 
-				httpClient.DefaultRequestHeaders.Add( header.Key, header.Value );
+				httpClient.DefaultRequestHeaders.TryAddWithoutValidation( header.Key, header.Value );
 			}
 	}
 
