@@ -240,3 +240,5 @@ Coverage
 nul
 /my-project
 /test-myth
+
+.claude/worktrees/
